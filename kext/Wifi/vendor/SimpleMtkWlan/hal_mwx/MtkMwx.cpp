@@ -77,6 +77,7 @@ OSDefineMetaClassAndStructors(MtkMwx, MtkHalService)
 #define PCI_PRODUCT_MEDIATEK_MT7921K   0x0608
 #define PCI_PRODUCT_MEDIATEK_MT7922    0x7922
 #define PCI_PRODUCT_MEDIATEK_RZ616     0x0616	/* MT7922 variant; Linux mt7921e loads MT7922 firmware */
+#define PCI_PRODUCT_MEDIATEK_MT7902    0x7902	/* Connac2 1x1 Wi-Fi 6E; ring 15 TX MCU, shared RX ring 0 */
 
 #define MWX_LOG(x...) printf("SimpleMtkWlan-mwx: " x)
 #define MWX_DEV_LOG(sc, fmt, args...) \
@@ -275,6 +276,7 @@ static const struct pci_matchid mwx_devices[] = {
 	{ PCI_VENDOR_MEDIATEK, PCI_PRODUCT_MEDIATEK_MT7921K },
 	{ PCI_VENDOR_MEDIATEK, PCI_PRODUCT_MEDIATEK_MT7922 },
 	{ PCI_VENDOR_MEDIATEK, PCI_PRODUCT_MEDIATEK_RZ616 },
+	{ PCI_VENDOR_MEDIATEK, PCI_PRODUCT_MEDIATEK_MT7902 },
 };
 
 /* Keep the OpenBSD DPRINTF path available, but do not enable it by default.
@@ -285,6 +287,8 @@ static const struct pci_matchid mwx_devices[] = {
 #define	MT7921_FIRMWARE_WM	"mwx-mt7961_ram_code_1"
 #define	MT7922_ROM_PATCH	"mwx-mt7922_patch_mcu_1_1_hdr"
 #define	MT7922_FIRMWARE_WM	"mwx-mt7922_ram_code_1"
+#define	MT7902_ROM_PATCH	"mwx-mt7902_patch_mcu_1_1_hdr"
+#define	MT7902_FIRMWARE_WM	"mwx-mt7902_ram_code_1"
 
 #if NBPFILTER > 0
 struct mwx_rx_radiotap_header {
@@ -523,7 +527,18 @@ struct mwx_awdl_native_tx_table {
 enum mwx_hw_type {
 	MWX_HW_MT7921,
 	MWX_HW_MT7922,
+	MWX_HW_MT7902,
 };
+
+static inline const char *
+mwx_hw_name(enum mwx_hw_type hw)
+{
+	switch (hw) {
+	case MWX_HW_MT7922: return "MT7922";
+	case MWX_HW_MT7902: return "MT7902";
+	default: return "MT7921";
+	}
+}
 
 struct mwx_setkey_task_arg {
 	struct ieee80211_node	*ni;
@@ -668,9 +683,10 @@ struct mwx_softc {
 	struct task		sc_syspm_task;
 	volatile SInt32		sc_syspm_req;
 	volatile SInt32		sc_syspm_done;
-	int			sc_syspm_want;	/* 1 suspend, 0 resume */
+	int			sc_syspm_want;	/* 0 resume, 1 suspend, 2 shutdown */
 	int			sc_syspm_result;
 	volatile int		sc_sys_suspended; /* WFDMA off, firmware owns */
+	volatile int		sc_shutting_down; /* systemWillShutdown WFSYS reset done */
 	uint32_t		sc_syspm_suspends;
 	uint32_t		sc_syspm_resumes;
 	uint32_t		sc_syspm_failures;
@@ -1571,7 +1587,8 @@ mwx_stop(struct ifnet *ifp)
 
 			mn = &sc->sc_vif.vif_mn;
 			mt7921_mcu_uni_add_dev(sc, &sc->sc_vif, mn, 0);
-			mwx_mcu_set_deep_sleep(sc, 1);
+			if (!sc->sc_shutting_down)
+				mwx_mcu_set_deep_sleep(sc, 1);
 			mt7921_mcu_set_mac_enable(sc, 0, 0);
 		}
 	}
@@ -2723,12 +2740,14 @@ mwx_intr(void *arg)
 			intr |= MT_INT_RX_DONE_DATA;
 	}
 
-	if (intr & MT_INT_TX_DONE_ALL)
+	const uint32_t tx_done_mask = sc->sc_hwtype == MWX_HW_MT7902 ?
+	    MT7902_INT_TX_DONE_ALL : MT_INT_TX_DONE_ALL;
+	if (intr & tx_done_mask)
 		mwx_dma_tx_done(sc);
 
 	if (intr & MT_INT_RX_DONE_WM)
 		mwx_dma_rx_done(sc, &sc->sc_rxfwdlq);
-	if (intr & MT_INT_RX_DONE_WM2)
+	if (sc->sc_hwtype != MWX_HW_MT7902 && (intr & MT_INT_RX_DONE_WM2))
 		mwx_dma_rx_done(sc, &sc->sc_rxmcuq);
 	if (intr & MT_INT_RX_DONE_DATA)
 		mwx_dma_rx_done(sc, &sc->sc_rxq);
@@ -2920,15 +2939,22 @@ mwx_attach(struct device *parent, struct device *self, void *aux)
 	sc->sc_pc = pa->pa_pc;
 	sc->sc_tag = pa->pa_tag;
 	sc->sc_dmat = pa->pa_dmat;
-	sc->sc_intr_mask = MT_INT_RX_DONE_ALL | MT_INT_TX_DONE_ALL |
-	    MT_INT_MCU_CMD;
-	if (PCI_PRODUCT(pa->pa_id) == PCI_PRODUCT_MEDIATEK_MT7922 ||
+	if (PCI_PRODUCT(pa->pa_id) == PCI_PRODUCT_MEDIATEK_MT7902)
+		sc->sc_hwtype = MWX_HW_MT7902;
+	else if (PCI_PRODUCT(pa->pa_id) == PCI_PRODUCT_MEDIATEK_MT7922 ||
 	    PCI_PRODUCT(pa->pa_id) == PCI_PRODUCT_MEDIATEK_RZ616)
 		sc->sc_hwtype = MWX_HW_MT7922;
 	else
 		sc->sc_hwtype = MWX_HW_MT7921;
+	/* MtkWireless: MT7902 uses MCU TX ring 15 (ENA15) and has no RX ring 4 (WM2). */
+	if (sc->sc_hwtype == MWX_HW_MT7902)
+		sc->sc_intr_mask = MT7902_INT_RX_DONE_ALL |
+		    MT7902_INT_TX_DONE_ALL | MT_INT_MCU_CMD;
+	else
+		sc->sc_intr_mask = MT_INT_RX_DONE_ALL | MT_INT_TX_DONE_ALL |
+		    MT_INT_MCU_CMD;
 	MWX_DEV_LOG(sc, "attach hardware type=%s\n",
-	    sc->sc_hwtype == MWX_HW_MT7922 ? "MT7922" : "MT7921");
+	    mwx_hw_name(sc->sc_hwtype));
 
 	memtype = pci_mapreg_type(pa->pa_pc, pa->pa_tag, PCI_MAPREG_START);
 	if (pci_mapreg_map(pa, PCI_MAPREG_START, memtype, 0,
@@ -2949,8 +2975,9 @@ mwx_attach(struct device *parent, struct device *self, void *aux)
 	MWX_DEV_LOG(sc, "attach interrupt mapped source=%s\n",
 	    pci_intr_string(pa->pa_pc, ih));
 
-	if (mwx_mcu_fw_pmctrl(sc) != 0 ||
-	    mwx_mcu_drv_pmctrl(sc) != 0) {
+	if (mwx_mcu_fw_pmctrl(sc) != 0)
+		MWX_DEV_LOG(sc, "attach MCU fw_pmctrl failed; attempting driver own + WFSYS reset\n");
+	if (mwx_mcu_drv_pmctrl(sc) != 0) {
 		MWX_DEV_LOG(sc, "attach MCU power control failed\n");
 		goto fail;
 	}
@@ -3301,6 +3328,12 @@ mwx_power_task(void *arg)
  * (mwx_dma_reinit_cond). WoWLAN stays off. Boot-arg amtk_syspm=0 skips it.
  */
 enum {
+	MWX_SYSPM_RESUME = 0,
+	MWX_SYSPM_SUSPEND = 1,
+	MWX_SYSPM_SHUTDOWN = 2,
+};
+
+enum {
 	MWX_SYSPM_STEP_NONE = 0,
 	MWX_SYSPM_STEP_DRV_OWN = 1,
 	MWX_SYSPM_STEP_HIF = 2,
@@ -3380,13 +3413,60 @@ mwx_syspm_run_gated(struct mwx_softc *sc, IOWorkLoop::Action action)
 	    kIOReturnSuccess ? 0 : ETIMEDOUT;
 }
 
+static IOReturn
+mwx_shutdown_reset_gated(OSObject *, void *arg, void *, void *, void *)
+{
+	struct mwx_softc *sc = (struct mwx_softc *)arg;
+
+	mwx_write(sc, MT_WFDMA0_HOST_INT_ENA, 0);
+	mwx_write(sc, MT_PCIE_MAC_INT_ENABLE, 0);
+	mwx_barrier(sc);
+	(void)mwx_dma_disable(sc, 1);
+	return mwx_wfsys_reset(sc) == 0 ? kIOReturnSuccess : kIOReturnIOError;
+}
+
+static int
+mwx_sys_shutdown(struct mwx_softc *sc)
+{
+	struct ifnet *ifp = &sc->sc_ic.ic_if;
+	int rv = 0;
+
+	if (sc->sc_shutting_down || !sc->sc_memh)
+		return 0;
+	sc->sc_shutting_down = 1;
+	OSSynchronizeIO();
+	if (ifp->if_flags & IFF_RUNNING)
+		mwx_stop(ifp);
+	else
+		mwx_awdl_quiesce(sc);
+	/* Wake from FW-own if setPowerStateOff already suspended the chip,
+	 * then stop WFDMA and reset WFSYS (Linux mt7921_pci_shutdown ->
+	 * mt7921e_unregister_device) so a warm reboot into Windows or macOS
+	 * sees a clean ROM-state chip rather than suspended firmware. */
+	(void)mwx_mcu_drv_pmctrl(sc);
+	rv = mwx_syspm_run_gated(sc, mwx_shutdown_reset_gated);
+	if (rv == ENXIO) {
+		mwx_write(sc, MT_WFDMA0_HOST_INT_ENA, 0);
+		mwx_write(sc, MT_PCIE_MAC_INT_ENABLE, 0);
+		mwx_barrier(sc);
+		(void)mwx_dma_disable(sc, 1);
+		rv = mwx_wfsys_reset(sc);
+	}
+	sc->sc_fw_loaded = 0;
+	sc->sc_sys_suspended = 1;
+	OSSynchronizeIO();
+	MWX_DEV_LOG(sc, "syspm: shutdown WFSYS reset rv=%d\n", rv);
+	return rv;
+}
+
 static int
 mwx_sys_suspend(struct mwx_softc *sc)
 {
 	struct ifnet *ifp = &sc->sc_ic.ic_if;
 	int rv;
 
-	if (!sc->sc_fw_loaded || sc->sc_sys_suspended || !sc->sc_memh)
+	if (!sc->sc_fw_loaded || sc->sc_sys_suspended || sc->sc_shutting_down ||
+	    !sc->sc_memh)
 		return 0;
 	if (ifp->if_flags & IFF_RUNNING)
 		mwx_stop(ifp);
@@ -3485,6 +3565,8 @@ mwx_sys_resume(struct mwx_softc *sc)
 		    sc->sc_syspm_last_step, rv);
 		return mwx_sys_resume_reload(sc, "resume failed");
 	}
+	/* Match Linux mt7921_pci_resume: leave deep sleep before HIF resume. */
+	(void)mwx_mcu_set_deep_sleep(sc, 0);
 	sc->sc_syspm_last_step = MWX_SYSPM_STEP_HIF;
 	rv2 = mwx_mcu_set_hif_suspend(sc, 0);
 	if (rv2 != 0) {
@@ -3505,7 +3587,9 @@ mwx_syspm_task(void *arg)
 	OSSynchronizeIO();
 	if (sc->sc_detaching)
 		rv = ENXIO;
-	else if (sc->sc_syspm_want) {
+	else if (sc->sc_syspm_want == MWX_SYSPM_SHUTDOWN) {
+		rv = mwx_sys_shutdown(sc);
+	} else if (sc->sc_syspm_want == MWX_SYSPM_SUSPEND) {
 		rv = mwx_sys_suspend(sc);
 		sc->sc_syspm_suspends++;
 	} else {
@@ -3517,7 +3601,8 @@ mwx_syspm_task(void *arg)
 		sc->sc_syspm_last_error = rv;
 	}
 	MWX_DEV_LOG(sc, "syspm %s result=%d step=%u suspended=%d\n",
-	    sc->sc_syspm_want ? "suspend" : "resume", rv,
+	    sc->sc_syspm_want == MWX_SYSPM_SHUTDOWN ? "shutdown" :
+	    sc->sc_syspm_want == MWX_SYSPM_SUSPEND ? "suspend" : "resume", rv,
 	    sc->sc_syspm_last_step, sc->sc_sys_suspended);
 	sc->sc_syspm_result = rv;
 	OSSynchronizeIO();
@@ -3978,6 +4063,9 @@ mwx_queue_fill(struct mwx_softc *sc, struct mwx_queue *q)
 	u_int idx, last;
 	int rv = 0;
 
+	if (!q->mq_map || q->mq_count == 0)
+		return 0;
+
 	last = (q->mq_count + q->mq_cons - 1) % q->mq_count;
 	idx = q->mq_prod;
 
@@ -4008,6 +4096,7 @@ mwx_queue_fill(struct mwx_softc *sc, struct mwx_queue *q)
 int
 mwx_dma_alloc(struct mwx_softc *sc)
 {
+	const bool is_mt7902 = sc->sc_hwtype == MWX_HW_MT7902;
 	int rv;
 
 	MWX_DEV_LOG(sc, "dma alloc start\n");
@@ -4016,22 +4105,25 @@ mwx_dma_alloc(struct mwx_softc *sc)
 	    MT_TX_DATA_RING_BASE)) != 0)
 		return rv;
 	if ((rv = mwx_queue_alloc(sc, &sc->sc_txmcuq, 256,
-	    MT_TX_MCU_RING_BASE)) != 0)
+	    is_mt7902 ? MT7902_TX_MCU_RING_BASE : MT_TX_MCU_RING_BASE)) != 0)
 		return rv;
 	if ((rv = mwx_queue_alloc(sc, &sc->sc_txfwdlq, 16 /* XXX */,
 	    MT_TX_FWDL_RING_BASE)) != 0)
 		return rv;
 
-	/* RX queues */
+	/* RX queues: MT7902 has no RX ring 4 (MCU_WA); RX ring 0 is 512 entries
+	 * and shared for both MCU events and TX-done notifications. */
 	if ((rv = mwx_queue_alloc(sc, &sc->sc_rxq, 256,
 	    MT_RX_DATA_RING_BASE)) != 0 ||
 	    (rv = mwx_queue_fill(sc, &sc->sc_rxq)) != 0)
 		return rv;
-	if ((rv = mwx_queue_alloc(sc, &sc->sc_rxmcuq, 256,
+	if (!is_mt7902 &&
+	    ((rv = mwx_queue_alloc(sc, &sc->sc_rxmcuq, 256,
 	    MT_RX_MCU_RING_BASE)) != 0 ||
-	    (rv = mwx_queue_fill(sc, &sc->sc_rxmcuq)) != 0)
+	    (rv = mwx_queue_fill(sc, &sc->sc_rxmcuq)) != 0))
 		return rv;
-	if ((rv = mwx_queue_alloc(sc, &sc->sc_rxfwdlq, 16 /* XXX */,
+	if ((rv = mwx_queue_alloc(sc, &sc->sc_rxfwdlq,
+	    is_mt7902 ? MT7902_RX_MCU_RING_SIZE : 16 /* XXX */,
 	    MT_RX_FWDL_RING_BASE)) != 0 ||
 	    (rv = mwx_queue_fill(sc, &sc->sc_rxfwdlq)) != 0)
 		return rv;
@@ -4069,7 +4161,8 @@ mwx_dma_reset_gated(OSObject *, void *arg, void *reset, void *, void *)
 
 	/* RX queues */
 	mwx_queue_reset(sc, &sc->sc_rxq);
-	mwx_queue_reset(sc, &sc->sc_rxmcuq);
+	if (sc->sc_hwtype != MWX_HW_MT7902)
+		mwx_queue_reset(sc, &sc->sc_rxmcuq);
 	mwx_queue_reset(sc, &sc->sc_rxfwdlq);
 
 	/* Reset rings no longer refer to old TXP tokens. Reclaim them for
@@ -4082,7 +4175,8 @@ mwx_dma_reset_gated(OSObject *, void *arg, void *reset, void *, void *)
 
 	/* refill RX queues */
 	if ((rv = mwx_queue_fill(sc, &sc->sc_rxq)) != 0 ||
-	    (rv = mwx_queue_fill(sc, &sc->sc_rxmcuq)) != 0 ||
+	    (sc->sc_hwtype != MWX_HW_MT7902 &&
+	    (rv = mwx_queue_fill(sc, &sc->sc_rxmcuq)) != 0) ||
 	    (rv = mwx_queue_fill(sc, &sc->sc_rxfwdlq)) != 0)
 		return rv;
 
@@ -4099,7 +4193,8 @@ mwx_dma_reset(struct mwx_softc *sc, int fullreset)
 
 	if (!ih || !ih->workloop || !sc->sc_txq.mq_map ||
 	    !sc->sc_txmcuq.mq_map || !sc->sc_txfwdlq.mq_map ||
-	    !sc->sc_rxq.mq_map || !sc->sc_rxmcuq.mq_map ||
+	    !sc->sc_rxq.mq_map ||
+	    (sc->sc_hwtype != MWX_HW_MT7902 && !sc->sc_rxmcuq.mq_map) ||
 	    !sc->sc_rxfwdlq.mq_map)
 		return ENXIO;
 	return ih->workloop->runAction(mwx_dma_reset_gated, ih, sc,
@@ -4142,7 +4237,8 @@ mwx_dma_reinit_cond(struct mwx_softc *sc)
 		return EBUSY;
 	if (!ih || !ih->workloop || !sc->sc_txq.mq_map ||
 	    !sc->sc_txmcuq.mq_map || !sc->sc_txfwdlq.mq_map ||
-	    !sc->sc_rxq.mq_map || !sc->sc_rxmcuq.mq_map ||
+	    !sc->sc_rxq.mq_map ||
+	    (sc->sc_hwtype != MWX_HW_MT7902 && !sc->sc_rxmcuq.mq_map) ||
 	    !sc->sc_rxfwdlq.mq_map)
 		return ENXIO;
 	return ih->workloop->runAction(mwx_dma_reinit_gated, ih, sc);
@@ -4158,7 +4254,8 @@ mwx_dma_free(struct mwx_softc *sc)
 
 	/* RX queues */
 	mwx_queue_free(sc, &sc->sc_rxq);
-	mwx_queue_free(sc, &sc->sc_rxmcuq);
+	if (sc->sc_rxmcuq.mq_map)
+		mwx_queue_free(sc, &sc->sc_rxmcuq);
 	mwx_queue_free(sc, &sc->sc_rxfwdlq);
 }
 
@@ -5216,8 +5313,8 @@ mwx_dump_mcu_state(struct mwx_softc *sc, uint32_t cmd, int seq)
 	    mwx_read(sc, MT_WFDMA0_HOST_INT_STA),
 	    mwx_read(sc, MT_WFDMA0_HOST_INT_ENA));
 	MWX_DEV_LOG(sc, "timeout diag rxmcu cpu=%u dma=%u cons=%u rxfwdl cpu=%u dma=%u cons=%u txmcu cpu=%u dma=%u cons=%u\n",
-	    mwx_read(sc, sc->sc_rxmcuq.mq_regbase + MT_DMA_CPU_IDX),
-	    mwx_read(sc, sc->sc_rxmcuq.mq_regbase + MT_DMA_DMA_IDX),
+	    sc->sc_rxmcuq.mq_map ? mwx_read(sc, sc->sc_rxmcuq.mq_regbase + MT_DMA_CPU_IDX) : 0,
+	    sc->sc_rxmcuq.mq_map ? mwx_read(sc, sc->sc_rxmcuq.mq_regbase + MT_DMA_DMA_IDX) : 0,
 	    sc->sc_rxmcuq.mq_cons,
 	    mwx_read(sc, sc->sc_rxfwdlq.mq_regbase + MT_DMA_CPU_IDX),
 	    mwx_read(sc, sc->sc_rxfwdlq.mq_regbase + MT_DMA_DMA_IDX),
@@ -5329,22 +5426,40 @@ void
 mwx_dma_enable(struct mwx_softc *sc)
 {
 #define PREFETCH(base, depth)   ((base) << 16 | (depth))
-	/* configure perfetch settings */
-	mwx_write(sc, MT_WFDMA0_RX_RING0_EXT_CTRL, PREFETCH(0x0, 0x4));
-	mwx_write(sc, MT_WFDMA0_RX_RING2_EXT_CTRL, PREFETCH(0x40, 0x4));
-	mwx_write(sc, MT_WFDMA0_RX_RING3_EXT_CTRL, PREFETCH(0x80, 0x4));
-	mwx_write(sc, MT_WFDMA0_RX_RING4_EXT_CTRL, PREFETCH(0xc0, 0x4));
-	mwx_write(sc, MT_WFDMA0_RX_RING5_EXT_CTRL, PREFETCH(0x100, 0x4));
+	/* configure prefetch settings */
+	if (sc->sc_hwtype == MWX_HW_MT7902) {
+		/* Linux mt792x_dma_prefetch: MT7902 RX0..3 and TX0..6, 15, 16 */
+		mwx_write(sc, MT_WFDMA0_RX_RING0_EXT_CTRL, PREFETCH(0x0000, 0x4));
+		mwx_write(sc, MT_WFDMA0_RX_RING1_EXT_CTRL, PREFETCH(0x0040, 0x4));
+		mwx_write(sc, MT_WFDMA0_RX_RING2_EXT_CTRL, PREFETCH(0x0080, 0x4));
+		mwx_write(sc, MT_WFDMA0_RX_RING3_EXT_CTRL, PREFETCH(0x00c0, 0x4));
 
-	mwx_write(sc, MT_WFDMA0_TX_RING0_EXT_CTRL, PREFETCH(0x140, 0x4));
-	mwx_write(sc, MT_WFDMA0_TX_RING1_EXT_CTRL, PREFETCH(0x180, 0x4));
-	mwx_write(sc, MT_WFDMA0_TX_RING2_EXT_CTRL, PREFETCH(0x1c0, 0x4));
-	mwx_write(sc, MT_WFDMA0_TX_RING3_EXT_CTRL, PREFETCH(0x200, 0x4));
-	mwx_write(sc, MT_WFDMA0_TX_RING4_EXT_CTRL, PREFETCH(0x240, 0x4));
-	mwx_write(sc, MT_WFDMA0_TX_RING5_EXT_CTRL, PREFETCH(0x280, 0x4));
-	mwx_write(sc, MT_WFDMA0_TX_RING6_EXT_CTRL, PREFETCH(0x2c0, 0x4));
-	mwx_write(sc, MT_WFDMA0_TX_RING16_EXT_CTRL, PREFETCH(0x340, 0x4));
-	mwx_write(sc, MT_WFDMA0_TX_RING17_EXT_CTRL, PREFETCH(0x380, 0x4));
+		mwx_write(sc, MT_WFDMA0_TX_RING0_EXT_CTRL, PREFETCH(0x0100, 0x4));
+		mwx_write(sc, MT_WFDMA0_TX_RING1_EXT_CTRL, PREFETCH(0x0140, 0x4));
+		mwx_write(sc, MT_WFDMA0_TX_RING2_EXT_CTRL, PREFETCH(0x0180, 0x4));
+		mwx_write(sc, MT_WFDMA0_TX_RING3_EXT_CTRL, PREFETCH(0x01c0, 0x4));
+		mwx_write(sc, MT_WFDMA0_TX_RING4_EXT_CTRL, PREFETCH(0x0200, 0x4));
+		mwx_write(sc, MT_WFDMA0_TX_RING5_EXT_CTRL, PREFETCH(0x0240, 0x4));
+		mwx_write(sc, MT_WFDMA0_TX_RING6_EXT_CTRL, PREFETCH(0x0280, 0x4));
+		mwx_write(sc, MT_WFDMA0_TX_RING15_EXT_CTRL, PREFETCH(0x02c0, 0x4));
+		mwx_write(sc, MT_WFDMA0_TX_RING16_EXT_CTRL, PREFETCH(0x0300, 0x4));
+	} else {
+		mwx_write(sc, MT_WFDMA0_RX_RING0_EXT_CTRL, PREFETCH(0x0, 0x4));
+		mwx_write(sc, MT_WFDMA0_RX_RING2_EXT_CTRL, PREFETCH(0x40, 0x4));
+		mwx_write(sc, MT_WFDMA0_RX_RING3_EXT_CTRL, PREFETCH(0x80, 0x4));
+		mwx_write(sc, MT_WFDMA0_RX_RING4_EXT_CTRL, PREFETCH(0xc0, 0x4));
+		mwx_write(sc, MT_WFDMA0_RX_RING5_EXT_CTRL, PREFETCH(0x100, 0x4));
+
+		mwx_write(sc, MT_WFDMA0_TX_RING0_EXT_CTRL, PREFETCH(0x140, 0x4));
+		mwx_write(sc, MT_WFDMA0_TX_RING1_EXT_CTRL, PREFETCH(0x180, 0x4));
+		mwx_write(sc, MT_WFDMA0_TX_RING2_EXT_CTRL, PREFETCH(0x1c0, 0x4));
+		mwx_write(sc, MT_WFDMA0_TX_RING3_EXT_CTRL, PREFETCH(0x200, 0x4));
+		mwx_write(sc, MT_WFDMA0_TX_RING4_EXT_CTRL, PREFETCH(0x240, 0x4));
+		mwx_write(sc, MT_WFDMA0_TX_RING5_EXT_CTRL, PREFETCH(0x280, 0x4));
+		mwx_write(sc, MT_WFDMA0_TX_RING6_EXT_CTRL, PREFETCH(0x2c0, 0x4));
+		mwx_write(sc, MT_WFDMA0_TX_RING16_EXT_CTRL, PREFETCH(0x340, 0x4));
+		mwx_write(sc, MT_WFDMA0_TX_RING17_EXT_CTRL, PREFETCH(0x380, 0x4));
+	}
 
 	/* reset dma idx */
 	mwx_write(sc, MT_WFDMA0_RST_DTX_PTR, ~0);
@@ -5661,15 +5776,18 @@ mwx_load_firmware(struct mwx_softc *sc)
 	size_t buflen = 0, fwlen = 0;
 	uint32_t reg, n_region, override = 0, option = 0;
 	int i, rv, sem;
+	bool mcu_restarted = false;
 
 	MWX_DEV_LOG(sc, "firmware load start hwtype=%s\n",
-	    sc->sc_hwtype == MWX_HW_MT7922 ? "MT7922" : "MT7921");
+	    sc->sc_hwtype == MWX_HW_MT7922 ? "MT7922" :
+	    sc->sc_hwtype == MWX_HW_MT7902 ? "MT7902" : "MT7921");
 	reg = mwx_read(sc, MT_CONN_ON_MISC) & MT_TOP_MISC2_FW_N9_RDY;
 	if (reg != 0 && sc->sc_fw_restart) {
 		/* Like mt76_connac_mcu_restart(): drop the running firmware. */
 		uint8_t req[4] = { 1, 0, 0, 0 };
 
 		sc->sc_fw_restart = 0;
+		mcu_restarted = true;
 		rv = mwx_mcu_send_msg(sc, MCU_CMD_NIC_POWER_CTRL, req,
 		    sizeof(req), NULL);
 		rv = mwx_poll(sc, MT_CONN_ON_MISC, MT_TOP_MISC2_FW_PWR_ON,
@@ -5686,6 +5804,19 @@ mwx_load_firmware(struct mwx_softc *sc)
 		return 0;
 	}
 	sc->sc_fw_restart = 0;
+	// Linux 9eef868b86db (mt792x_load_firmware): restart MCU and poll
+	// PWR_ON state before ROM patch download on MT7902.
+	if (sc->sc_hwtype == MWX_HW_MT7902 && !mcu_restarted) {
+		uint8_t req[4] = { 1, 0, 0, 0 };
+
+		(void)mwx_mcu_send_msg(sc, MCU_CMD_NIC_POWER_CTRL, req,
+		    sizeof(req), NULL);
+		if (mwx_poll(sc, MT_CONN_ON_MISC, MT_TOP_MISC2_FW_PWR_ON,
+		    MT_TOP_MISC_FW_STATE, 1000) != 0) {
+			MWX_DEV_LOG(sc, "MCU not ready before ROM patch misc=0x%08x\n",
+			    mwx_read(sc, MT_CONN_ON_MISC));
+		}
+	}
 	// Do not identify an already-running, unexamined image as the bundled one.
 	memset(&sc->sc_capa.fw_features, 0, sizeof(sc->sc_capa.fw_features));
 	sc->sc_capa.fw_features_error = ENOENT;
@@ -5699,6 +5830,10 @@ mwx_load_firmware(struct mwx_softc *sc)
 	case MWX_HW_MT7922:
 		rompatch = MT7922_ROM_PATCH;
 		fw = MT7922_FIRMWARE_WM;
+		break;
+	case MWX_HW_MT7902:
+		rompatch = MT7902_ROM_PATCH;
+		fw = MT7902_FIRMWARE_WM;
 		break;
 	}
 	MWX_DEV_LOG(sc, "firmware selected patch=%s wm=%s\n", rompatch, fw);
@@ -6201,6 +6336,11 @@ mwx_mcu_set_deep_sleep(struct mwx_softc *sc, int ena)
 	struct mwx_connac_config req = {
 		.resp_type = 0,
 	};
+
+	/* MtkWireless: Linux 6d32fb257689 disables runtime PM and deep sleep
+	 * on MT7902; enabling deep sleep can wedge the chip or break RX/wake. */
+	if (sc->sc_hwtype == MWX_HW_MT7902 && ena != 0)
+		return 0;
 
 	DPRINTF("%s: %s deep sleep\n", DEVNAME(sc), ena ? "enable" : "disable");
 	snprintf((char *)req.data, sizeof(req.data), "KeepFullPwr %d", !ena);
@@ -6779,8 +6919,8 @@ mwx_request_fullreset(struct mwx_softc *sc, const char *reason,
 	uint64_t now;
 
 	if ((sc->sc_knobs & MWX_KNOB_AUTORESET) == 0 || sc->sc_resetting ||
-	    sc->sc_detaching || sc->sc_sys_suspended || sc->sc_nswq == NULL ||
-	    (sc->sc_ic.ic_if.if_flags & IFF_RUNNING) == 0)
+	    sc->sc_detaching || sc->sc_sys_suspended || sc->sc_shutting_down ||
+	    sc->sc_nswq == NULL || (sc->sc_ic.ic_if.if_flags & IFF_RUNNING) == 0)
 		return false;
 	now = mtk_join_now();
 	if (sc->sc_fullreset_last_at_us != 0 && now >= sc->sc_fullreset_last_at_us &&
@@ -6818,7 +6958,7 @@ mwx_dma_timeo(void *arg)
 	    MT_WFDMA0_GLO_CFG_TX_DMA_EN | MT_WFDMA0_GLO_CFG_RX_DMA_EN;
 
 	if ((ifp->if_flags & IFF_RUNNING) == 0 || sc->sc_resetting ||
-	    sc->sc_detaching || sc->sc_sys_suspended)
+	    sc->sc_detaching || sc->sc_sys_suspended || sc->sc_shutting_down)
 		return;
 
 	glo = mwx_read(sc, MT_WFDMA0_GLO_CFG);
@@ -6861,6 +7001,8 @@ mwx_dma_timeo(void *arg)
 	 * exhaustion) and retry partial refills under memory pressure. */
 	struct mwx_queue *rxqs[3] = { &sc->sc_rxq, &sc->sc_rxmcuq, &sc->sc_rxfwdlq };
 	for (int i = 0; i < 3; i++) {
+		if (!rxqs[i]->mq_map || rxqs[i]->mq_count == 0)
+			continue;
 		if (mwx_dma_rx_pending(sc, rxqs[i])) {
 			sc->sc_rx_irq_rescues++;
 			mwx_dma_rx_done(sc, rxqs[i]);
@@ -7410,6 +7552,21 @@ mt7921_mcu_rate_txpower_band(struct mwx_softc *sc, int band,
 		    NULL);
 		if (rv != 0)
 			break;
+		/* Linux 14a7ba034fcd: read MT_PSE_BASE via MCU on MT7902 to
+		 * avoid PSE buffer underflow after large TX-power commands. */
+		if (sc->sc_hwtype == MWX_HW_MT7902) {
+			struct {
+				uint32_t addr;
+				uint32_t val;
+			} __packed reg_req = { htole32(MT_PSE_BASE), 0 };
+			int reg_seq = 0;
+			uint32_t reg_val = 0;
+
+			if (mwx_mcu_send_msg(sc, MCU_CE_QUERY_REG_READ,
+			    &reg_req, sizeof(reg_req), &reg_seq) == 0)
+				(void)mwx_mcu_wait_resp_int(sc,
+				    MCU_CE_QUERY_REG_READ, reg_seq, &reg_val);
+		}
 	}
 
 	return rv;
@@ -9581,8 +9738,14 @@ MtkMwx::detach(IOPCIDevice *device)
     for (unsigned seq=1;seq<nitems(com->sc_mcu_wait);++seq)
         mwx_mcu_cancel_seq(com,com->sc_mcu_wait[seq].mcu_cmd,seq);
     if (com->sc_memh) {
+        if (!com->sc_shutting_down)
+            (void)mwx_mcu_drv_pmctrl(com);
         mwx_write(com, MT_WFDMA0_HOST_INT_ENA, 0);
+        mwx_write(com, MT_PCIE_MAC_INT_ENABLE, 0);
+        mwx_barrier(com);
         mwx_dma_disable(com, 1);
+        if (!com->sc_shutting_down)
+            (void)mwx_wfsys_reset(com);
     }
     if (com->sc_net_attached) {
         ieee80211_ifdetach(ifp);
@@ -9735,7 +9898,7 @@ MtkMwx::systemPower(bool suspend)
 		return kIOReturnUnsupported;
 	if (!suspend && !com->sc_sys_suspended)
 		return kIOReturnSuccess;
-	com->sc_syspm_want = suspend ? 1 : 0;
+	com->sc_syspm_want = suspend ? MWX_SYSPM_SUSPEND : MWX_SYSPM_RESUME;
 	OSSynchronizeIO();
 	SInt32 requested = OSIncrementAtomic(&com->sc_syspm_req) + 1;
 	task_add(com->sc_nswq, &com->sc_syspm_task);
@@ -9748,6 +9911,44 @@ MtkMwx::systemPower(bool suspend)
 		if (com->sc_syspm_done == requested)
 			return com->sc_syspm_result ? kIOReturnIOError : kIOReturnSuccess;
 		mwxSleepNsec(com, 0, "mwx-syspm", MSEC_TO_NSEC(10));
+		if (com->sc_detaching)
+			return kIOReturnNotAttached;
+	}
+	return kIOReturnTimeout;
+}
+
+static bool
+mwx_shutdown_reset_enabled()
+{
+	static int enabled = -1;
+	if (enabled < 0) {
+		int value = 1;
+		PE_parse_boot_argn("amtk_shutdown_reset", &value, sizeof(value));
+		enabled = value != 0;
+	}
+	return enabled != 0;
+}
+
+IOReturn
+MtkMwx::systemShutdown()
+{
+	if (!com || com->sc_detaching)
+		return kIOReturnNotAttached;
+	if (!mwx_shutdown_reset_enabled())
+		return kIOReturnUnsupported;
+	if (com->sc_shutting_down)
+		return kIOReturnSuccess;
+	if (!com->sc_nswq)
+		return mwx_sys_shutdown(com) == 0 ? kIOReturnSuccess : kIOReturnIOError;
+	com->sc_syspm_want = MWX_SYSPM_SHUTDOWN;
+	OSSynchronizeIO();
+	SInt32 requested = OSIncrementAtomic(&com->sc_syspm_req) + 1;
+	task_add(com->sc_nswq, &com->sc_syspm_task);
+	for (unsigned i = 0; i < 300; i++) {
+		OSSynchronizeIO();
+		if (com->sc_syspm_done == requested)
+			return com->sc_syspm_result ? kIOReturnIOError : kIOReturnSuccess;
+		mwxSleepNsec(com, 0, "mwx-shutdown", MSEC_TO_NSEC(10));
 		if (com->sc_detaching)
 			return kIOReturnNotAttached;
 	}
@@ -9797,7 +9998,7 @@ MtkMwx::getFirmwareVersion()
 {
 	if (com == NULL)
 		return "MT792x";
-	return com->sc_hwtype == MWX_HW_MT7922 ? "MT7922" : "MT7921";
+	return mwx_hw_name(com->sc_hwtype);
 }
 
 int16_t
@@ -9829,6 +10030,8 @@ MtkMwx::getFirmwareName()
 {
 	if (com == NULL || com->sc_hwtype == MWX_HW_MT7922)
 		return MT7922_FIRMWARE_WM;
+	if (com->sc_hwtype == MWX_HW_MT7902)
+		return MT7902_FIRMWARE_WM;
 	return MT7921_FIRMWARE_WM;
 }
 
@@ -11043,13 +11246,20 @@ static uint8_t mwx_awdl_phy()
     return (uint8_t)value;
 }
 
+// Single-stream radios (MT7902) stay on the 1SS HT MCS 7 ladder (phy=0)
+// instead of climbing onto 2SS VHT rungs.
+static uint8_t mwx_awdl_phy_for(const struct mwx_softc *sc)
+{
+    return (sc && sc->sc_capa.num_streams < 2) ? 0 : mwx_awdl_phy();
+}
+
 // Center of the non-DFS 80 MHz block holding a 5 GHz AWDL channel, or 0 to
 // stay at 20 MHz. Associated, never overlap the AP's block with another
 // primary channel, and on the AP's own channel only at the AP's 80 MHz
 // (one tuning for both; ForbiddenItlwm #26 saw losses otherwise).
 static uint8_t mwx_awdl_center80(mwx_softc *sc,uint8_t channel)
 {
-    if(mwx_awdl_phy()<2 || sc->sc_awdl_wide_off || sc->sc_awdl_tx_status.ofdmOnly) return 0;
+    if(mwx_awdl_phy_for(sc)<2 || sc->sc_awdl_wide_off || sc->sc_awdl_tx_status.ofdmOnly) return 0;
     uint8_t first;
     if(channel>=36 && channel<=48) first=36;
     else if(channel>=149 && channel<=161) first=149;
@@ -11545,7 +11755,7 @@ IOReturn MtkMwx::awdlEnable(const uint8_t *address, bool enable, const AwdlSyncG
     mwx_clear(sc,MT_WF_RFCR(0),mwx_awdl_filter_mask);
     for(unsigned i=0;i<3;++i) mwx_awdl_reset_rate(sc,i);
     sc->sc_awdl_tx_status.ofdmOnly=!mwx_awdl_ht_enabled();
-    sc->sc_awdl_tx_status.phy=mwx_awdl_phy();
+    sc->sc_awdl_tx_status.phy=mwx_awdl_phy_for(sc);
     sc->sc_awdl_tx_status.band2g=false;
     sc->sc_awdl_tx_status.wide=false;
     sc->sc_awdl_roc_center80=0;
@@ -12333,7 +12543,7 @@ IOReturn MtkMwx::awdlPeer(const uint8_t *address,bool add)
         basic->extra_info=htole16(EXTRA_INFO_VER | (add ? EXTRA_INFO_NEW : 0));
         memcpy(basic->peer_addr,address,6);
         if(add && includeRa && mwx_awdl_txba_enabled()) {
-            const bool vht=mwx_awdl_phy()>=1;
+            const bool vht=mwx_awdl_phy_for(com)>=1;
             const bool ldpc=mwx_awdl_ldpc_enabled();
             const bool sgi=mwx_awdl_sgi_enabled();
             uint16_t htCap=IEEE80211_HTCAP_SMPS_DIS << IEEE80211_HTCAP_SMPS_SHIFT;
@@ -12383,11 +12593,11 @@ IOReturn MtkMwx::awdlPeer(const uint8_t *address,bool add)
             if(mwx_awdl_txba_enabled()) {
                 auto ht=(wtbl_ht *)mwx_append_tlv(msg,&wcount,WTBL_HT,sizeof(wtbl_ht));
                 ht->ht=1; ht->ldpc=mwx_awdl_ldpc_enabled() ? 1 : 0;
-                ht->af=mwx_awdl_phy()>=1 ? 7 : 3; ht->mm=0;
+                ht->af=mwx_awdl_phy_for(com)>=1 ? 7 : 3; ht->mm=0;
                 wlen+=sizeof(*ht);
                 // MtkWireless: VHT rungs (amtk_awdl_phy >= 1) are aggregated
                 // as VHT A-MPDUs; the MAC needs the peer marked VHT for that.
-                if(mwx_awdl_phy()>=1) {
+                if(mwx_awdl_phy_for(com)>=1) {
                     auto vht=(wtbl_vht *)mwx_append_tlv(msg,&wcount,WTBL_VHT,sizeof(wtbl_vht));
                     vht->vht=1; vht->ldpc=mwx_awdl_ldpc_enabled() ? 1 : 0;
                     wlen+=sizeof(*vht);

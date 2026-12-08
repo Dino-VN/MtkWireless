@@ -60,6 +60,9 @@ public:
     // System sleep: HIF suspend + WFDMA/IRQ quiesce + firmware own (true),
     // or its reverse (false). Call with the interface already stopped.
     IOReturn systemPower(bool suspend);
+    // System restart/power-off: ensure driver own, disable WFDMA/IRQs, and
+    // run WFSYS reset (Linux mt7921_pci_shutdown) so the card reboots cleanly.
+    IOReturn systemShutdown();
     void systemPowerStats(uint32_t out[9]);
     void publishHealthDiagnostics();
 

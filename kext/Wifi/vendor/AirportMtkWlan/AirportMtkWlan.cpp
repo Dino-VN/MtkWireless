@@ -8,6 +8,7 @@
 
 #include "AirportMtkWlan.hpp"
 #include "CountryLocale.hpp"
+#include <IOKit/IOMessage.h>
 #include <sys/_netstat.h>
 #include <crypto/sha1.h>
 #include <net80211/ieee80211_priv.h>
@@ -1416,9 +1417,10 @@ void AirportMtkWlan::setPowerStateOff()
         IOReturn status = hal->waitPowerTransition();
         setProperty("MTKSleepStopStatus", static_cast<uint64_t>(status), 32);
         IOLog("AirportMtkWlan: sleep HAL stop status=0x%x\n", status);
-        // MtkWireless: quiesce WFDMA/interrupts and hand the chip to the
-        // firmware only after the stop finished (mt7921_pci_suspend).
-        if (status == kIOReturnSuccess) {
+        // MtkWireless: during restart/power-off, systemWillShutdown resets
+        // WFSYS so the card starts cleanly in the next OS. Do not re-enter
+        // HIF suspend / FW-own after that reset.
+        if (status == kIOReturnSuccess && !systemShuttingDown) {
             status = hal->systemPower(true);
             setProperty("MTKSleepSuspendStatus", static_cast<uint64_t>(status), 32);
             IOLog("AirportMtkWlan: sleep HAL suspend status=0x%x\n", status);
@@ -1426,6 +1428,38 @@ void AirportMtkWlan::setPowerStateOff()
         publishSystemPowerStats(hal);
     }
     pmPolicyMaker->acknowledgeSetPowerState();
+}
+
+static IOReturn runSystemShutdownGated(OSObject *owner, void *, void *, void *, void *)
+{
+    if (auto *self = OSDynamicCast(AirportMtkWlan, owner))
+        self->handleSystemShutdownGated();
+    return kIOReturnSuccess;
+}
+
+void AirportMtkWlan::handleSystemShutdownGated()
+{
+    systemShuttingDown = true;
+    if (bsdInterface)
+        disableAdapter(bsdInterface);
+    if (auto *hal = OSDynamicCast(MtkMwx, fHalService)) {
+        (void)hal->waitPowerTransition();
+        IOReturn status = hal->systemShutdown();
+        IOLog("AirportMtkWlan: shutdown HAL WFSYS reset status=0x%x\n", status);
+        publishSystemPowerStats(hal);
+    }
+}
+
+void AirportMtkWlan::systemWillShutdown(IOOptionBits specifier)
+{
+    if (specifier == kIOMessageSystemWillPowerOff ||
+        specifier == kIOMessageSystemWillRestart) {
+        if (auto *gate = getCommandGate())
+            gate->runAction(runSystemShutdownGated);
+        else
+            handleSystemShutdownGated();
+    }
+    super::systemWillShutdown(specifier);
 }
 
 void AirportMtkWlan::publishSystemPowerStats(MtkMwx *hal)
@@ -1444,6 +1478,7 @@ void AirportMtkWlan::publishSystemPowerStats(MtkMwx *hal)
 void AirportMtkWlan::setPowerStateOn()
 {
     XYLog("%s\n", __FUNCTION__);
+    systemShuttingDown = false;
     pmPowerState = kPowerStateOn;
     if (auto *hal = OSDynamicCast(MtkMwx, fHalService)) {
         // Undo the system suspend even when Wi-Fi stays off.
