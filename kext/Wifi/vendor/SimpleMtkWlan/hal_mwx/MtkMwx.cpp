@@ -683,9 +683,10 @@ struct mwx_softc {
 	struct task		sc_syspm_task;
 	volatile SInt32		sc_syspm_req;
 	volatile SInt32		sc_syspm_done;
-	int			sc_syspm_want;	/* 1 suspend, 0 resume */
+	int			sc_syspm_want;	/* 0 resume, 1 suspend, 2 shutdown */
 	int			sc_syspm_result;
 	volatile int		sc_sys_suspended; /* WFDMA off, firmware owns */
+	volatile int		sc_shutting_down; /* systemWillShutdown WFSYS reset done */
 	uint32_t		sc_syspm_suspends;
 	uint32_t		sc_syspm_resumes;
 	uint32_t		sc_syspm_failures;
@@ -1586,7 +1587,8 @@ mwx_stop(struct ifnet *ifp)
 
 			mn = &sc->sc_vif.vif_mn;
 			mt7921_mcu_uni_add_dev(sc, &sc->sc_vif, mn, 0);
-			mwx_mcu_set_deep_sleep(sc, 1);
+			if (!sc->sc_shutting_down)
+				mwx_mcu_set_deep_sleep(sc, 1);
 			mt7921_mcu_set_mac_enable(sc, 0, 0);
 		}
 	}
@@ -2973,8 +2975,9 @@ mwx_attach(struct device *parent, struct device *self, void *aux)
 	MWX_DEV_LOG(sc, "attach interrupt mapped source=%s\n",
 	    pci_intr_string(pa->pa_pc, ih));
 
-	if (mwx_mcu_fw_pmctrl(sc) != 0 ||
-	    mwx_mcu_drv_pmctrl(sc) != 0) {
+	if (mwx_mcu_fw_pmctrl(sc) != 0)
+		MWX_DEV_LOG(sc, "attach MCU fw_pmctrl failed; attempting driver own + WFSYS reset\n");
+	if (mwx_mcu_drv_pmctrl(sc) != 0) {
 		MWX_DEV_LOG(sc, "attach MCU power control failed\n");
 		goto fail;
 	}
@@ -3325,6 +3328,12 @@ mwx_power_task(void *arg)
  * (mwx_dma_reinit_cond). WoWLAN stays off. Boot-arg amtk_syspm=0 skips it.
  */
 enum {
+	MWX_SYSPM_RESUME = 0,
+	MWX_SYSPM_SUSPEND = 1,
+	MWX_SYSPM_SHUTDOWN = 2,
+};
+
+enum {
 	MWX_SYSPM_STEP_NONE = 0,
 	MWX_SYSPM_STEP_DRV_OWN = 1,
 	MWX_SYSPM_STEP_HIF = 2,
@@ -3404,13 +3413,60 @@ mwx_syspm_run_gated(struct mwx_softc *sc, IOWorkLoop::Action action)
 	    kIOReturnSuccess ? 0 : ETIMEDOUT;
 }
 
+static IOReturn
+mwx_shutdown_reset_gated(OSObject *, void *arg, void *, void *, void *)
+{
+	struct mwx_softc *sc = (struct mwx_softc *)arg;
+
+	mwx_write(sc, MT_WFDMA0_HOST_INT_ENA, 0);
+	mwx_write(sc, MT_PCIE_MAC_INT_ENABLE, 0);
+	mwx_barrier(sc);
+	(void)mwx_dma_disable(sc, 1);
+	return mwx_wfsys_reset(sc) == 0 ? kIOReturnSuccess : kIOReturnIOError;
+}
+
+static int
+mwx_sys_shutdown(struct mwx_softc *sc)
+{
+	struct ifnet *ifp = &sc->sc_ic.ic_if;
+	int rv = 0;
+
+	if (sc->sc_shutting_down || !sc->sc_memh)
+		return 0;
+	sc->sc_shutting_down = 1;
+	OSSynchronizeIO();
+	if (ifp->if_flags & IFF_RUNNING)
+		mwx_stop(ifp);
+	else
+		mwx_awdl_quiesce(sc);
+	/* Wake from FW-own if setPowerStateOff already suspended the chip,
+	 * then stop WFDMA and reset WFSYS (Linux mt7921_pci_shutdown ->
+	 * mt7921e_unregister_device) so a warm reboot into Windows or macOS
+	 * sees a clean ROM-state chip rather than suspended firmware. */
+	(void)mwx_mcu_drv_pmctrl(sc);
+	rv = mwx_syspm_run_gated(sc, mwx_shutdown_reset_gated);
+	if (rv == ENXIO) {
+		mwx_write(sc, MT_WFDMA0_HOST_INT_ENA, 0);
+		mwx_write(sc, MT_PCIE_MAC_INT_ENABLE, 0);
+		mwx_barrier(sc);
+		(void)mwx_dma_disable(sc, 1);
+		rv = mwx_wfsys_reset(sc);
+	}
+	sc->sc_fw_loaded = 0;
+	sc->sc_sys_suspended = 1;
+	OSSynchronizeIO();
+	MWX_DEV_LOG(sc, "syspm: shutdown WFSYS reset rv=%d\n", rv);
+	return rv;
+}
+
 static int
 mwx_sys_suspend(struct mwx_softc *sc)
 {
 	struct ifnet *ifp = &sc->sc_ic.ic_if;
 	int rv;
 
-	if (!sc->sc_fw_loaded || sc->sc_sys_suspended || !sc->sc_memh)
+	if (!sc->sc_fw_loaded || sc->sc_sys_suspended || sc->sc_shutting_down ||
+	    !sc->sc_memh)
 		return 0;
 	if (ifp->if_flags & IFF_RUNNING)
 		mwx_stop(ifp);
@@ -3509,6 +3565,8 @@ mwx_sys_resume(struct mwx_softc *sc)
 		    sc->sc_syspm_last_step, rv);
 		return mwx_sys_resume_reload(sc, "resume failed");
 	}
+	/* Match Linux mt7921_pci_resume: leave deep sleep before HIF resume. */
+	(void)mwx_mcu_set_deep_sleep(sc, 0);
 	sc->sc_syspm_last_step = MWX_SYSPM_STEP_HIF;
 	rv2 = mwx_mcu_set_hif_suspend(sc, 0);
 	if (rv2 != 0) {
@@ -3529,7 +3587,9 @@ mwx_syspm_task(void *arg)
 	OSSynchronizeIO();
 	if (sc->sc_detaching)
 		rv = ENXIO;
-	else if (sc->sc_syspm_want) {
+	else if (sc->sc_syspm_want == MWX_SYSPM_SHUTDOWN) {
+		rv = mwx_sys_shutdown(sc);
+	} else if (sc->sc_syspm_want == MWX_SYSPM_SUSPEND) {
 		rv = mwx_sys_suspend(sc);
 		sc->sc_syspm_suspends++;
 	} else {
@@ -3541,7 +3601,8 @@ mwx_syspm_task(void *arg)
 		sc->sc_syspm_last_error = rv;
 	}
 	MWX_DEV_LOG(sc, "syspm %s result=%d step=%u suspended=%d\n",
-	    sc->sc_syspm_want ? "suspend" : "resume", rv,
+	    sc->sc_syspm_want == MWX_SYSPM_SHUTDOWN ? "shutdown" :
+	    sc->sc_syspm_want == MWX_SYSPM_SUSPEND ? "suspend" : "resume", rv,
 	    sc->sc_syspm_last_step, sc->sc_sys_suspended);
 	sc->sc_syspm_result = rv;
 	OSSynchronizeIO();
@@ -4001,6 +4062,9 @@ mwx_queue_fill(struct mwx_softc *sc, struct mwx_queue *q)
 {
 	u_int idx, last;
 	int rv = 0;
+
+	if (!q->mq_map || q->mq_count == 0)
+		return 0;
 
 	last = (q->mq_count + q->mq_cons - 1) % q->mq_count;
 	idx = q->mq_prod;
@@ -5712,6 +5776,7 @@ mwx_load_firmware(struct mwx_softc *sc)
 	size_t buflen = 0, fwlen = 0;
 	uint32_t reg, n_region, override = 0, option = 0;
 	int i, rv, sem;
+	bool mcu_restarted = false;
 
 	MWX_DEV_LOG(sc, "firmware load start hwtype=%s\n",
 	    sc->sc_hwtype == MWX_HW_MT7922 ? "MT7922" :
@@ -5722,6 +5787,7 @@ mwx_load_firmware(struct mwx_softc *sc)
 		uint8_t req[4] = { 1, 0, 0, 0 };
 
 		sc->sc_fw_restart = 0;
+		mcu_restarted = true;
 		rv = mwx_mcu_send_msg(sc, MCU_CMD_NIC_POWER_CTRL, req,
 		    sizeof(req), NULL);
 		rv = mwx_poll(sc, MT_CONN_ON_MISC, MT_TOP_MISC2_FW_PWR_ON,
@@ -5738,12 +5804,18 @@ mwx_load_firmware(struct mwx_softc *sc)
 		return 0;
 	}
 	sc->sc_fw_restart = 0;
-	// Linux mt792x_load_firmware: ensure MCU is in PWR_ON state before patch download.
-	if (sc->sc_hwtype == MWX_HW_MT7902 &&
-	    mwx_poll(sc, MT_CONN_ON_MISC, MT_TOP_MISC2_FW_PWR_ON,
-	    MT_TOP_MISC_FW_STATE, 1000) != 0) {
-		MWX_DEV_LOG(sc, "MCU not ready before ROM patch misc=0x%08x\n",
-		    mwx_read(sc, MT_CONN_ON_MISC));
+	// Linux 9eef868b86db (mt792x_load_firmware): restart MCU and poll
+	// PWR_ON state before ROM patch download on MT7902.
+	if (sc->sc_hwtype == MWX_HW_MT7902 && !mcu_restarted) {
+		uint8_t req[4] = { 1, 0, 0, 0 };
+
+		(void)mwx_mcu_send_msg(sc, MCU_CMD_NIC_POWER_CTRL, req,
+		    sizeof(req), NULL);
+		if (mwx_poll(sc, MT_CONN_ON_MISC, MT_TOP_MISC2_FW_PWR_ON,
+		    MT_TOP_MISC_FW_STATE, 1000) != 0) {
+			MWX_DEV_LOG(sc, "MCU not ready before ROM patch misc=0x%08x\n",
+			    mwx_read(sc, MT_CONN_ON_MISC));
+		}
 	}
 	// Do not identify an already-running, unexamined image as the bundled one.
 	memset(&sc->sc_capa.fw_features, 0, sizeof(sc->sc_capa.fw_features));
@@ -6264,6 +6336,11 @@ mwx_mcu_set_deep_sleep(struct mwx_softc *sc, int ena)
 	struct mwx_connac_config req = {
 		.resp_type = 0,
 	};
+
+	/* MtkWireless: Linux 6d32fb257689 disables runtime PM and deep sleep
+	 * on MT7902; enabling deep sleep can wedge the chip or break RX/wake. */
+	if (sc->sc_hwtype == MWX_HW_MT7902 && ena != 0)
+		return 0;
 
 	DPRINTF("%s: %s deep sleep\n", DEVNAME(sc), ena ? "enable" : "disable");
 	snprintf((char *)req.data, sizeof(req.data), "KeepFullPwr %d", !ena);
@@ -6842,8 +6919,8 @@ mwx_request_fullreset(struct mwx_softc *sc, const char *reason,
 	uint64_t now;
 
 	if ((sc->sc_knobs & MWX_KNOB_AUTORESET) == 0 || sc->sc_resetting ||
-	    sc->sc_detaching || sc->sc_sys_suspended || sc->sc_nswq == NULL ||
-	    (sc->sc_ic.ic_if.if_flags & IFF_RUNNING) == 0)
+	    sc->sc_detaching || sc->sc_sys_suspended || sc->sc_shutting_down ||
+	    sc->sc_nswq == NULL || (sc->sc_ic.ic_if.if_flags & IFF_RUNNING) == 0)
 		return false;
 	now = mtk_join_now();
 	if (sc->sc_fullreset_last_at_us != 0 && now >= sc->sc_fullreset_last_at_us &&
@@ -6881,7 +6958,7 @@ mwx_dma_timeo(void *arg)
 	    MT_WFDMA0_GLO_CFG_TX_DMA_EN | MT_WFDMA0_GLO_CFG_RX_DMA_EN;
 
 	if ((ifp->if_flags & IFF_RUNNING) == 0 || sc->sc_resetting ||
-	    sc->sc_detaching || sc->sc_sys_suspended)
+	    sc->sc_detaching || sc->sc_sys_suspended || sc->sc_shutting_down)
 		return;
 
 	glo = mwx_read(sc, MT_WFDMA0_GLO_CFG);
@@ -9661,8 +9738,14 @@ MtkMwx::detach(IOPCIDevice *device)
     for (unsigned seq=1;seq<nitems(com->sc_mcu_wait);++seq)
         mwx_mcu_cancel_seq(com,com->sc_mcu_wait[seq].mcu_cmd,seq);
     if (com->sc_memh) {
+        if (!com->sc_shutting_down)
+            (void)mwx_mcu_drv_pmctrl(com);
         mwx_write(com, MT_WFDMA0_HOST_INT_ENA, 0);
+        mwx_write(com, MT_PCIE_MAC_INT_ENABLE, 0);
+        mwx_barrier(com);
         mwx_dma_disable(com, 1);
+        if (!com->sc_shutting_down)
+            (void)mwx_wfsys_reset(com);
     }
     if (com->sc_net_attached) {
         ieee80211_ifdetach(ifp);
@@ -9815,7 +9898,7 @@ MtkMwx::systemPower(bool suspend)
 		return kIOReturnUnsupported;
 	if (!suspend && !com->sc_sys_suspended)
 		return kIOReturnSuccess;
-	com->sc_syspm_want = suspend ? 1 : 0;
+	com->sc_syspm_want = suspend ? MWX_SYSPM_SUSPEND : MWX_SYSPM_RESUME;
 	OSSynchronizeIO();
 	SInt32 requested = OSIncrementAtomic(&com->sc_syspm_req) + 1;
 	task_add(com->sc_nswq, &com->sc_syspm_task);
@@ -9828,6 +9911,44 @@ MtkMwx::systemPower(bool suspend)
 		if (com->sc_syspm_done == requested)
 			return com->sc_syspm_result ? kIOReturnIOError : kIOReturnSuccess;
 		mwxSleepNsec(com, 0, "mwx-syspm", MSEC_TO_NSEC(10));
+		if (com->sc_detaching)
+			return kIOReturnNotAttached;
+	}
+	return kIOReturnTimeout;
+}
+
+static bool
+mwx_shutdown_reset_enabled()
+{
+	static int enabled = -1;
+	if (enabled < 0) {
+		int value = 1;
+		PE_parse_boot_argn("amtk_shutdown_reset", &value, sizeof(value));
+		enabled = value != 0;
+	}
+	return enabled != 0;
+}
+
+IOReturn
+MtkMwx::systemShutdown()
+{
+	if (!com || com->sc_detaching)
+		return kIOReturnNotAttached;
+	if (!mwx_shutdown_reset_enabled())
+		return kIOReturnUnsupported;
+	if (com->sc_shutting_down)
+		return kIOReturnSuccess;
+	if (!com->sc_nswq)
+		return mwx_sys_shutdown(com) == 0 ? kIOReturnSuccess : kIOReturnIOError;
+	com->sc_syspm_want = MWX_SYSPM_SHUTDOWN;
+	OSSynchronizeIO();
+	SInt32 requested = OSIncrementAtomic(&com->sc_syspm_req) + 1;
+	task_add(com->sc_nswq, &com->sc_syspm_task);
+	for (unsigned i = 0; i < 300; i++) {
+		OSSynchronizeIO();
+		if (com->sc_syspm_done == requested)
+			return com->sc_syspm_result ? kIOReturnIOError : kIOReturnSuccess;
+		mwxSleepNsec(com, 0, "mwx-shutdown", MSEC_TO_NSEC(10));
 		if (com->sc_detaching)
 			return kIOReturnNotAttached;
 	}

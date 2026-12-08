@@ -50,10 +50,12 @@ defs = definitions({
     'MT_WFDMA0_HOST_INT_STA', 'MT_WFDMA0_HOST_INT_ENA',
     'MT_DMA_DMA_IDX',
     'MT_INT_RX_DONE_DATA', 'MT_INT_RX_DONE_WM', 'MT_INT_RX_DONE_WM2',
-    'MT_INT_TX_DONE_ALL', 'MT_INT_MCU_CMD',
+    'MT_INT_TX_DONE_ALL', 'MT7902_INT_TX_DONE_ALL', 'MT7902_INT_TX_DONE_MCU_WM',
+    'MT_INT_MCU_CMD',
     'HOST_RX_DONE_INT_ENA0', 'HOST_RX_DONE_INT_ENA2', 'HOST_RX_DONE_INT_ENA4',
     'MT_INT_TX_DONE_MCU_WM', 'MT_INT_TX_DONE_FWDL', 'MT_INT_TX0_TO_TX14',
-    'HOST_TX_DONE_INT_ENA16', 'HOST_TX_DONE_INT_ENA17', 'MCU2HOST_SW_INT_ENA',
+    'HOST_TX_DONE_INT_ENA15', 'HOST_TX_DONE_INT_ENA16', 'HOST_TX_DONE_INT_ENA17',
+    'MCU2HOST_SW_INT_ENA',
 })
 
 code = r'''
@@ -70,6 +72,7 @@ code = r'''
 #define DEVNAME(sc) "mwx0"
 ''' + defs + '\n' + fullreset_enum + r'''
 
+enum mwx_hw_type { MWX_HW_MT7921, MWX_HW_MT7922, MWX_HW_MT7902 };
 struct ifnet { int if_flags = IFF_RUNNING; };
 struct ieee80211com { ifnet ic_if; };
 struct task { int queued = 0; };
@@ -81,12 +84,15 @@ struct mwx_queue {
     uint32_t mq_count = 256;
     uint32_t mq_cons = 0;
     uint32_t mq_prod = 0;
+    int dummy_map = 1;
+    int *mq_map = &dummy_map;
     mwx_desc dummy_desc{};
     mwx_queue_data dummy_data{};
     mwx_desc *mq_desc = &dummy_desc;
     mwx_queue_data *mq_data = &dummy_data;
 };
 struct mwx_softc {
+    enum mwx_hw_type sc_hwtype = MWX_HW_MT7922;
     ieee80211com sc_ic;
     uint32_t sc_intr_mask = MT_INT_RX_DONE_DATA | MT_INT_RX_DONE_WM |
                             MT_INT_RX_DONE_WM2 | MT_INT_TX_DONE_ALL |
@@ -111,6 +117,7 @@ struct mwx_softc {
     int8_t sc_resetting = 0;
     bool sc_detaching = false;
     volatile int sc_sys_suspended = 0;
+    volatile int sc_shutting_down = 0;
     uint32_t sc_rx_pkt_normal = 0;
     uint32_t sc_rx_pkt_normal_mcu = 0;
     int sc_dma_to = 0;
@@ -148,7 +155,11 @@ static void mwx_dma_rx_done(mwx_softc *, mwx_queue *q) {
     rx_done_qs.push_back(q);
     q->mq_cons = mwx_read(nullptr, q->mq_regbase + MT_DMA_DMA_IDX);
 }
-static int mwx_queue_fill(mwx_softc *, mwx_queue *) { ++rx_fill_calls; return 0; }
+static int mwx_queue_fill(mwx_softc *, mwx_queue *q) {
+    assert(q->mq_map != nullptr && q->mq_count > 0);
+    ++rx_fill_calls;
+    return 0;
+}
 static void mwx_dma_tx_done(mwx_softc *) { ++tx_done_calls; }
 static void task_add(taskq *, task *t) { ++t->queued; }
 static int timeout_add_sec(int *t, int sec) { *t = sec; return 0; }
@@ -315,6 +326,32 @@ static void test_dma_timeo_and_ser() {
     mwx_intr(&sc);
     assert(sc.sc_ser_events == 2 && sc.sc_fullreset_task.queued == 3);
     assert(sc.sc_fullreset_last_reason == MWX_FULLRESET_SER);
+
+    // 6. MT7902: absent sc_rxmcuq (mq_map=nullptr, mq_count=0) is skipped in
+    //    mwx_dma_timeo and mwx_intr, and TX MCU ring 15 triggers mwx_dma_tx_done.
+    mwx_softc sc02;
+    init_queues(sc02);
+    sc02.sc_hwtype = MWX_HW_MT7902;
+    sc02.sc_intr_mask = MT_INT_RX_DONE_DATA | MT_INT_RX_DONE_WM |
+                        MT7902_INT_TX_DONE_ALL | MT_INT_MCU_CMD;
+    sc02.sc_rxmcuq.mq_map = nullptr;
+    sc02.sc_rxmcuq.mq_count = 0;
+    sc02.sc_rxmcuq.mq_desc = nullptr;
+    sc02.sc_rxmcuq.mq_data = nullptr;
+    regs.clear();
+    rx_done_calls = rx_fill_calls = tx_done_calls = 0;
+    rx_done_qs.clear();
+    regs[MT_WFDMA0_GLO_CFG] = MT_WFDMA0_GLO_CFG_TX_DMA_EN | MT_WFDMA0_GLO_CFG_RX_DMA_EN;
+    mwx_dma_timeo(&sc02);
+    assert(rx_fill_calls == 2); // sc_rxq + sc_rxfwdlq only, never sc_rxmcuq
+    regs[MT_WFDMA0_HOST_INT_STA] = MT7902_INT_TX_DONE_MCU_WM;
+    mwx_intr(&sc02);
+    assert(tx_done_calls == 1);
+    // Shutting down suppresses watchdog and autoreset.
+    sc02.sc_shutting_down = 1;
+    sc02.sc_dma_to = 0;
+    mwx_dma_timeo(&sc02);
+    assert(sc02.sc_dma_to == 0 && sc02.sc_fullreset_task.queued == 0);
 }
 
 int main() {

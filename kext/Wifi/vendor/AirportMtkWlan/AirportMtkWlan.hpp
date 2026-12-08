@@ -223,9 +223,11 @@ public:
     virtual IOReturn registerWithPolicyMaker( IOService * policyMaker ) override;
     virtual IOReturn setPowerState( unsigned long powerStateOrdinal,
                                     IOService *   policyMaker) override;
+    virtual void systemWillShutdown( IOOptionBits specifier ) override;
     virtual IOReturn setWakeOnMagicPacket( bool active ) override;
     void setPowerStateOff(void);
     void setPowerStateOn(void);
+    void handleSystemShutdownGated(void);
     void publishSystemPowerStats(MtkMwx *hal);
     void unregistPM();
     bool initPCIPowerManagment(IOPCIDevice *provider);
@@ -275,6 +277,7 @@ public:
     UInt8 pmPCICapPtr;
     bool magicPacketEnabled;
     bool magicPacketSupported;
+    bool systemShuttingDown = false;
     
     //AWDL
     uint8_t *syncFrameTemplate;

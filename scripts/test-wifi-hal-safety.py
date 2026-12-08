@@ -106,20 +106,28 @@ int bus_dmamap_load_mbuf(void *,Map *map,mbuf *m,unsigned) {
 void bus_dmamap_unload(void *,Map *m) { assert(m->loaded); m->loaded=false; ++unloads; }
 void bus_dmamap_sync(void *,Map *m,size_t,size_t,unsigned) { assert(m); }
 struct WorkLoop {
+    using Action = IOReturn(*)(OSObject *,void *,void *,void *,void *);
     unsigned calls=0;
-    IOReturn runAction(IOReturn(*f)(OSObject *,void *,void *,void *,void *),OSObject *o,void *a,void *b=nullptr) {
+    IOReturn runAction(Action f,OSObject *o,void *a,void *b=nullptr) {
         bool previous=gated; gated=true; ++calls; auto rv=f(o,a,b,nullptr,nullptr); gated=previous; return rv;
     }
 };
+using IOWorkLoop = WorkLoop;
 struct Interrupt:OSObject { WorkLoop *workloop=nullptr; };
 using pci_intr_handle_t=Interrupt *;
 constexpr unsigned MT_WFDMA0_HOST_INT_ENA=1,MT_PCIE_MAC_INT_ENABLE=2;
 constexpr unsigned MT_CONN_ON_MISC=3,MT_TOP_MISC2_FW_N9_RDY=4,MT_TOP_MISC2_FW_PWR_ON=8,MT_TOP_MISC_FW_STATE=12;
-constexpr unsigned MCU_CMD_NIC_POWER_CTRL=20,MCU_CMD_FW_SCATTER=21,MCU_CE_CMD_SET_RATE_TX_POWER=22,MCU_CE_QUERY_REG_READ=23;
+constexpr unsigned MCU_CMD_NIC_POWER_CTRL=20,MCU_CMD_FW_SCATTER=21,MCU_CE_CMD_SET_RATE_TX_POWER=22,MCU_CE_QUERY_REG_READ=23,MCU_CE_CMD_CHIP_CONFIG=24;
 constexpr unsigned MT_PSE_BASE=0x820c8000u;
 constexpr unsigned MWX_FW_CHUNK=4096;
 constexpr int MWX_HW_MT7921=0,MWX_HW_MT7922=1,MWX_HW_MT7902=2,M_DEVBUF=0;
+constexpr int IFF_RUNNING=0x40;
+constexpr int kIOReturnSuccess=0,kIOReturnIOError=-1;
 const char *MT7921_ROM_PATCH="patch1",*MT7921_FIRMWARE_WM="ram1",*MT7922_ROM_PATCH="patch2",*MT7922_FIRMWARE_WM="ram2",*MT7902_ROM_PATCH="patch3",*MT7902_FIRMWARE_WM="ram3";
+inline void OSSynchronizeIO() {}
+struct ifnet { int if_flags=0; };
+struct ieee80211com { ifnet ic_if; };
+struct mwx_connac_config { uint16_t resp_type; uint16_t type; uint8_t data[128]; };
 '''
 
 MODEL = r'''
@@ -132,10 +140,14 @@ struct mwx_queue {
 struct mwx_txwi { bool busy=true; };
 struct mwx_txwi_desc { unsigned mt_count=2; mwx_txwi mt_data[2]; };
 struct mwx_softc {
+    ieee80211com sc_ic;
     void *sc_dmat=nullptr; Interrupt *sc_ih=nullptr;
+    uintptr_t sc_memh=1;
     mwx_queue sc_txq,sc_txmcuq,sc_txfwdlq,sc_rxq,sc_rxmcuq,sc_rxfwdlq;
     mwx_txwi_desc sc_txwi;
     char sc_alpha2[4]={'0','0',0,0}; int sc_hwtype=MWX_HW_MT7921; bool sc_fw_restart=false;
+    int8_t sc_fw_loaded=1;
+    volatile int sc_sys_suspended=0, sc_shutting_down=0;
     struct { mtk_wlan_fw_features fw_features{}; int fw_features_error=0; bool fw_features_loaded=false; } sc_capa;
     ~mwx_softc() {
         for(auto q:{&sc_txq,&sc_txmcuq,&sc_txfwdlq,&sc_rxq,&sc_rxmcuq,&sc_rxfwdlq})
@@ -144,12 +156,17 @@ struct mwx_softc {
 };
 std::vector<std::pair<unsigned,unsigned>> writes;
 void mwx_write(mwx_softc *,unsigned reg,unsigned val) { writes.push_back({reg,val}); }
+void mwx_barrier(mwx_softc *) {}
 void *mwx_txq_lock=nullptr;
 void IOLockLock(void *) { assert(!locked); locked=true; }
 void IOLockUnlock(void *) { assert(locked); locked=false; }
 void mwx_txwi_put_locked(mwx_softc *,mwx_txwi *mt) { assert(gated&&locked); mt->busy=false; }
-int mwx_dma_disable(mwx_softc *,int) { assert(gated); return dmaError; }
-int mwx_wfsys_reset(mwx_softc *) { assert(gated); return 0; }
+unsigned dmaDisables=0,wfsysResets=0,drvPmctrls=0,stopCalls=0,awdlQuiesces=0;
+int mwx_dma_disable(mwx_softc *,int) { assert(gated); ++dmaDisables; return dmaError; }
+int mwx_wfsys_reset(mwx_softc *) { assert(gated); ++wfsysResets; return 0; }
+int mwx_mcu_drv_pmctrl(mwx_softc *) { ++drvPmctrls; return 0; }
+void mwx_stop(ifnet *ifp) { ++stopCalls; ifp->if_flags&=~IFF_RUNNING; }
+void mwx_awdl_quiesce(mwx_softc *) { ++awdlQuiesces; }
 void mwx_queue_reset(mwx_softc *,mwx_queue *q) {
     assert(gated); ++resets; q->mq_cons=q->mq_prod=0;
     for(auto &d:q->mq_data) if(d.md_mbuf) {
@@ -159,7 +176,7 @@ void mwx_queue_reset(mwx_softc *,mwx_queue *q) {
 void mwx_dma_enable(mwx_softc *) { assert(gated); ++enables; }
 std::vector<std::vector<uint8_t>> messages;
 int sendError=0;
-unsigned pseReads=0,pseWaits=0;
+unsigned pseReads=0,pseWaits=0,nicPowerCtrls=0,deepSleepMsgs=0;
 void mt7921_mcu_build_sku(mwx_softc *,int band,int8_t *power) { memset(power,band,MT_SKU_POWER_LIMIT); }
 int mwx_mcu_send_mbuf(mwx_softc *,unsigned cmd,mbuf *m,int *) {
     assert(cmd==MCU_CE_CMD_SET_RATE_TX_POWER);
@@ -172,6 +189,11 @@ int mwx_mcu_send_msg(mwx_softc *,unsigned cmd,const void *data,size_t len,int *s
         uint32_t addr=0; std::memcpy(&addr,data,4);
         assert(addr==MT_PSE_BASE);
         *seqp=7; ++pseReads;
+    } else if(cmd==MCU_CMD_NIC_POWER_CTRL) {
+        assert(len==4&&seqp==nullptr);
+        ++nicPowerCtrls;
+    } else if(cmd==MCU_CE_CMD_CHIP_CONFIG) {
+        ++deepSleepMsgs;
     }
     return 0;
 }
@@ -252,6 +274,9 @@ static void refill() {
         assert(!d.md_mbuf&&!d.md_map->loaded&&unloads==before+1&&liveMbufs==0&&desc.buf0==0);
     }
     mappingSegments=1; mappingAddress=0x10000000; mappingLength=0;
+    // Unallocated RX queue (MT7902 sc_rxmcuq) must be a safe no-op.
+    mwx_softc scEmpty; scEmpty.sc_rxmcuq.mq_map=nullptr; scEmpty.sc_rxmcuq.mq_count=0;
+    assert(mwx_queue_fill(&scEmpty,&scEmpty.sc_rxmcuq)==0);
 }
 static void reset() {
     mwx_softc sc; WorkLoop loop; Interrupt interrupt; interrupt.workloop=&loop; sc.sc_ih=&interrupt;
@@ -270,18 +295,42 @@ static void reset() {
 static void firmware() {
     for(int chip:{MWX_HW_MT7921,MWX_HW_MT7922,MWX_HW_MT7902}) for(int sem:{-1,0,EIO}) for(int badPatch:{0,EINVAL}) {
         mwx_softc sc; sc.sc_hwtype=chip; semaphoreResult=sem; patchError=badPatch;
-        semGets=releases=patches=rams=starts=0;
+        semGets=releases=patches=rams=starts=nicPowerCtrls=0;
         int rv=mwx_load_firmware(&sc);
         if(sem==-1) assert(rv==0&&patches==0&&releases==0&&rams==1&&starts==1);
         else if(sem!=0) assert(rv==sem&&patches==0&&releases==0&&rams==0&&starts==0);
         else if(badPatch) assert(rv==badPatch&&patches==1&&releases==1&&rams==0&&starts==0);
         else assert(rv==0&&patches==1&&releases==1&&rams==1&&starts==1);
+        assert(nicPowerCtrls==(chip==MWX_HW_MT7902?1u:0u));
         assert(semGets==1&&firmwareBuffers==0);
     }
 }
+static void deepSleepAndShutdown() {
+    mwx_softc sc22; sc22.sc_hwtype=MWX_HW_MT7922;
+    deepSleepMsgs=0;
+    assert(mwx_mcu_set_deep_sleep(&sc22,1)==0&&deepSleepMsgs==1);
+    assert(mwx_mcu_set_deep_sleep(&sc22,0)==0&&deepSleepMsgs==2);
+
+    // MT7902 suppresses deep-sleep enable (Linux 6d32fb257689) while still allowing disable.
+    mwx_softc sc02; sc02.sc_hwtype=MWX_HW_MT7902;
+    deepSleepMsgs=0;
+    assert(mwx_mcu_set_deep_sleep(&sc02,1)==0&&deepSleepMsgs==0);
+    assert(mwx_mcu_set_deep_sleep(&sc02,0)==0&&deepSleepMsgs==1);
+
+    // Shutdown resets WFSYS even if the chip was already suspended into FW-own.
+    WorkLoop loop; Interrupt interrupt; interrupt.workloop=&loop;
+    sc02.sc_ih=&interrupt; sc02.sc_sys_suspended=1; sc02.sc_ic.ic_if.if_flags=0;
+    writes.clear(); drvPmctrls=dmaDisables=wfsysResets=stopCalls=awdlQuiesces=0;
+    assert(mwx_sys_shutdown(&sc02)==0);
+    assert(sc02.sc_shutting_down==1&&sc02.sc_fw_loaded==0&&sc02.sc_sys_suspended==1);
+    assert(drvPmctrls==1&&dmaDisables==1&&wfsysResets==1&&awdlQuiesces==1&&stopCalls==0);
+    assert(writes.size()==2&&writes[0]==std::make_pair(MT_WFDMA0_HOST_INT_ENA,0u)&&writes[1]==std::make_pair(MT_PCIE_MAC_INT_ENABLE,0u));
+    // Second shutdown is idempotent.
+    assert(mwx_sys_shutdown(&sc02)==0&&wfsysResets==1);
+}
 int main() {
-    powerTables(); refill(); reset(); assert(liveMbufs==0); firmware();
-    std::puts("HAL safety: poisoned MCU buffers, all TX-power batch sizes, partial RX refill, invalid mappings, gated reset and preloaded ROM patch passed");
+    powerTables(); refill(); reset(); assert(liveMbufs==0); firmware(); deepSleepAndShutdown();
+    std::puts("HAL safety: poisoned MCU buffers, all TX-power batch sizes, partial RX refill, invalid mappings, gated reset, preloaded ROM patch, MT7902 deep sleep and shutdown WFSYS reset passed");
 }
 '''
 
@@ -294,7 +343,9 @@ code += MODEL
 for signature in ('struct mbuf *\nmwx_mcu_alloc_msg(', 'void\nmwx_mcu_set_len(',
                   'int\nmt7921_mcu_rate_txpower_band(', 'int\nmwx_buf_fill(',
                   'int\nmwx_queue_fill(', 'static IOReturn\nmwx_dma_reset_gated(',
-                  'int\nmwx_dma_reset('):
+                  'int\nmwx_dma_reset(', 'static int\nmwx_syspm_run_gated(',
+                  'static IOReturn\nmwx_shutdown_reset_gated(',
+                  'static int\nmwx_sys_shutdown(', 'int\nmwx_mcu_set_deep_sleep('):
     code += '\n' + function(HAL, signature)
 code += FIRMWARE + function(HAL, 'int\nmwx_load_firmware(') + MAIN
 with tempfile.TemporaryDirectory(prefix='mtk-hal-safety-') as directory:
