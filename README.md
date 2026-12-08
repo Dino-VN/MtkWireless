@@ -33,10 +33,11 @@ The project ships two kexts that work independently of each other:
 
 ## What works
 
-Everything below was tested on **one machine**: macOS 26.7.1 (25G241) and
-26.7.2 (25G332), SMBIOS MacPro7,1, MT7921 Wi-Fi `14c3:7961` with Bluetooth
-`0489:e0cd`, and an iPhone 15 Pro Max (`iPhone16,2`) on iOS 18 and iOS 27.
-"Untested" means the code exists but nobody has confirmed it on hardware yet.
+Everything below was tested on **one machine**: macOS 26.7.1 (25G241),
+26.7.2 (25G332) and 26.7.3 (25G342), SMBIOS MacPro7,1 / Mac15,14, MT7921
+Wi-Fi `14c3:7961` with Bluetooth `0489:e0cd`, and an iPhone 15 Pro Max
+(`iPhone16,2`) on iOS 18 and iOS 27. "Untested" means the code exists but
+nobody has confirmed it on hardware yet.
 
 ### By macOS build
 
@@ -45,13 +46,13 @@ build. Check yours with `sw_vers -buildVersion`.
 
 | macOS | Wi-Fi, pairing, audio | AirDrop / Handoff (BLE advertising) | Wideband mic (HFP mSBC) | Instant Hotspot |
 |---|---|---|---|---|
+| 26.7.3 (25G342) | Works | Works (1.1.1+) | Works (1.1.1+) | Works (1.1.1+) |
 | 26.7.2 (25G332) | Works | Works | Works | Works |
 | 26.7.1 (25G241) | Works | Works | Works | Untested |
-| 26.7.3 (25G342) | Untested | Untested | Untested | Untested |
 | Other 26.x | Untested | Untested | Untested | Untested |
 
-On 25G342 the patches (1.1.1+) match the `bluetoothd` binary in offline
-tests, but nothing has been run on real hardware yet. On any build the kext
+On 25G342 (and newer Tahoe builds), MtkWireless 1.1.1+ resolves `bluetoothd`
+patches dynamically; 25G342 is verified on hardware. On any build the kext
 checks every signature before patching and leaves a feature unpatched when
 the check fails, so an unsupported build loses that feature instead of
 crashing `bluetoothd`.
@@ -104,24 +105,29 @@ Keep a bootable copy of your current EFI on a USB stick before you start.
 ### Installer script
 
 ```sh
-sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/Dino-VN/MtkWireless/main/scripts/install.sh)"
+curl -fsSL https://raw.githubusercontent.com/Dino-VN/MtkWireless/main/scripts/install.sh | bash
 ```
 
-The script asks before it changes anything, and backs up `config.plist` and
-every kext it removes to `~/Desktop/MtkWireless-backup-<date>`. It:
+Opens an interactive CLI (no Python or Xcode required) showing your macOS build,
+detected MediaTek Wi-Fi / Bluetooth hardware and loaded kext versions, with a
+menu to:
 
-1. detects the MediaTek Wi-Fi and Bluetooth hardware and installs only the
-   kexts that have matching hardware;
-2. finds and mounts the EFI partition OpenCore booted from;
-3. downloads the latest release, or updates an older installed version;
-4. removes conflicting Intel, Broadcom and MediaTek kexts from
-   `EFI/OC/Kexts` and `Kernel → Add`;
-5. adds Lilu and BlueToolFixup if missing, fixes the load order and sets the
-   Bluetooth NVRAM keys;
-6. prints which features your macOS build supports.
+1. **Install / Update** — downloads the latest release, auto-detects and mounts
+   the OpenCore EFI (or lets you pick another), previews the **Install Plan**,
+   backs up `config.plist` and replaced/removed kexts to
+   `~/Desktop/MtkWireless-backup-<date>/`, removes conflicting kexts, installs
+   missing `Lilu` / `BlueToolFixup`, sets Bluetooth NVRAM keys, validates with
+   `plutil -lint`, and reports what works on your macOS build.
+2. **Uninstall** — removes MtkWireless kexts from `EFI/OC/Kexts` and
+   `Kernel → Add` (with backup).
+3. **Show live status** — checks loaded kexts, `RustSelfTestFailed`, Bluetooth
+   `Chipset`/`State` + patch counters, and Wi-Fi status.
 
-Options: `--dry-run` shows what would change, `--force` reinstalls,
-`--version v1.0.7` installs a specific release. Reboot when it finishes.
+CLI flags (`./scripts/install.sh` or `curl ... | bash -s -- <flags>`):
+`--dry-run`, `--yes`/`-y`, `--force`, `--efi DIR`, `--oc-dir DIR`,
+`--kexts DIR`, `--version TAG`, `--status`, `--uninstall`.
+Reboot when done (and choose **Reset NVRAM** once in OpenCore if Bluetooth
+NVRAM keys were added).
 
 ### Manual install
 
@@ -225,7 +231,7 @@ Run the collector **right after the failure**, before restarting Bluetooth or
 toggling Wi-Fi:
 
 ```sh
-script="$(curl -fsSL https://raw.githubusercontent.com/Dino-VN/MtkWireless/main/scripts/collect-logs.sh)" && sudo bash -c "$script"
+curl -fsSL https://raw.githubusercontent.com/Dino-VN/MtkWireless/main/scripts/collect-logs.sh | sudo bash
 ```
 
 It writes `MtkWireless-Logs-<date>-<random>.zip` to your Desktop. The bundle
@@ -235,10 +241,10 @@ last 5 minutes of Wi-Fi / Bluetooth / AirDrop logs. It only reads: it does not
 restart daemons, load kexts, change settings or upload anything. It needs no
 Xcode or Python.
 
-Useful options, added after `--`:
+With options (pass after `bash -s --`):
 
 ```sh
-sudo bash -c "$script" -- --last 15m --verbose --notes "AirDrop Mac to iPhone stalls"
+curl -fsSL https://raw.githubusercontent.com/Dino-VN/MtkWireless/main/scripts/collect-logs.sh | sudo bash -s -- --last 15m --verbose --notes "AirDrop Mac to iPhone stalls"
 ```
 
 | Option | Effect |

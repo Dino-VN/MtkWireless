@@ -34,10 +34,10 @@ Dự án cung cấp hai kext hoạt động độc lập với nhau:
 ## Những gì hoạt động
 
 Các thử nghiệm bên dưới đều được thực hiện trên **một máy**: macOS 26.7.1
-(25G241) và 26.7.2 (25G332), SMBIOS MacPro7,1, Wi-Fi MT7921 `14c3:7961`
-với Bluetooth `0489:e0cd`, và iPhone 15 Pro Max (`iPhone16,2`) chạy iOS 18
-và iOS 27. "Chưa kiểm chứng" nghĩa là đã có mã xử lý nhưng chưa ai xác nhận
-hoạt động trên phần cứng thật.
+(25G241), 26.7.2 (25G332) và 26.7.3 (25G342), SMBIOS MacPro7,1 / Mac15,14,
+Wi-Fi MT7921 `14c3:7961` với Bluetooth `0489:e0cd`, và iPhone 15 Pro Max
+(`iPhone16,2`) chạy iOS 18 và iOS 27. "Chưa kiểm chứng" nghĩa là đã có mã xử
+lý nhưng chưa ai xác nhận hoạt động trên phần cứng thật.
 
 ### Theo bản build macOS
 
@@ -46,16 +46,16 @@ bản build macOS. Kiểm tra bản của bạn bằng `sw_vers -buildVersion`.
 
 | macOS | Wi-Fi, ghép đôi, âm thanh | AirDrop / Handoff (BLE advertising) | Micro băng rộng (HFP mSBC) | Instant Hotspot |
 |---|---|---|---|---|
+| 26.7.3 (25G342) | Hoạt động | Hoạt động (1.1.1+) | Hoạt động (1.1.1+) | Hoạt động (1.1.1+) |
 | 26.7.2 (25G332) | Hoạt động | Hoạt động | Hoạt động | Hoạt động |
 | 26.7.1 (25G241) | Hoạt động | Hoạt động | Hoạt động | Không. Patch cần 25G332; hãy cập nhật lên 26.7.2 |
-| 26.7.3 (25G342) | Chưa kiểm chứng | Chưa kiểm chứng | Chưa kiểm chứng | Chưa kiểm chứng |
 | Các bản 26.x khác | Chưa kiểm chứng | Chưa kiểm chứng | Chưa kiểm chứng | Chưa kiểm chứng |
 
-Trên 25G342, các patch (1.1.1+) khớp với binary `bluetoothd` trong thử
-nghiệm offline, nhưng chưa chạy trên phần cứng thật. Trên mọi bản build,
-kext kiểm tra từng signature trước khi patch và bỏ qua tính năng nếu kiểm
-tra không đạt. Vì vậy, bản build không được hỗ trợ sẽ mất tính năng đó
-thay vì làm `bluetoothd` crash.
+Trên 25G342 (và các bản Tahoe mới hơn), MtkWireless 1.1.1+ tự phân giải patch
+`bluetoothd` động; 25G342 đã được kiểm chứng trên phần cứng thật. Trên mọi bản
+build, kext kiểm tra từng signature trước khi patch và bỏ qua tính năng nếu kiểm
+tra không đạt. Vì vậy, bản build không được hỗ trợ sẽ mất tính năng đó thay vì
+làm `bluetoothd` crash.
 
 ### Wi-Fi
 
@@ -105,24 +105,27 @@ Trước khi bắt đầu, hãy giữ một bản EFI hiện tại có thể kh�
 ### Script cài đặt
 
 ```sh
-sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/Dino-VN/MtkWireless/main/scripts/install.sh)"
+curl -fsSL https://raw.githubusercontent.com/Dino-VN/MtkWireless/main/scripts/install.sh | bash
 ```
 
-Script sẽ hỏi trước khi thay đổi và sao lưu `config.plist` cùng mọi kext bị
-xóa vào `~/Desktop/MtkWireless-backup-<date>`. Script sẽ:
+Mở CLI tương tác (không cần Python hay Xcode) hiển thị bản build macOS, phần
+cứng Wi-Fi / Bluetooth MediaTek và phiên bản kext đang nạp, với menu:
 
-1. nhận diện phần cứng Wi-Fi và Bluetooth MediaTek, chỉ cài kext khớp với
-   phần cứng;
-2. tìm và mount phân vùng EFI mà OpenCore đã khởi động từ đó;
-3. tải bản phát hành mới nhất hoặc cập nhật bản đã cài cũ hơn;
-4. xóa các kext Intel, Broadcom và MediaTek xung đột khỏi `EFI/OC/Kexts`
-   và `Kernel → Add`;
-5. thêm Lilu và BlueToolFixup nếu thiếu, sửa thứ tự nạp và thiết lập các
-   khóa NVRAM Bluetooth;
-6. hiển thị những tính năng mà bản build macOS của bạn hỗ trợ.
+1. **Install / Update** — tải bản mới nhất, tự tìm và mount EFI OpenCore (hoặc
+   cho chọn EFI khác), xem trước **Install Plan**, sao lưu `config.plist` và
+   kext cũ ra `~/Desktop/MtkWireless-backup-<date>/`, gỡ kext xung đột, tải
+   `Lilu` / `BlueToolFixup` nếu thiếu, đặt khóa NVRAM Bluetooth, kiểm tra
+   `plutil -lint`, và báo tính năng hỗ trợ theo bản build macOS.
+2. **Uninstall** — gỡ kext MtkWireless khỏi `EFI/OC/Kexts` và `Kernel → Add`
+   (có sao lưu).
+3. **Show live status** — kiểm tra kext đang nạp, `RustSelfTestFailed`, trạng
+   thái Bluetooth (`Chipset`/`State` + bộ đếm patch) và Wi-Fi.
 
-Tùy chọn: `--dry-run` xem trước thay đổi, `--force` cài lại,
-`--version v1.0.7` cài một bản phát hành cụ thể. Khởi động lại khi hoàn tất.
+Cờ CLI (`./scripts/install.sh` hoặc `curl ... | bash -s -- <cờ>`):
+`--dry-run`, `--yes`/`-y`, `--force`, `--efi DIR`, `--oc-dir DIR`,
+`--kexts DIR`, `--version TAG`, `--status`, `--uninstall`.
+Khởi động lại khi hoàn tất (và chọn **Reset NVRAM** một lần trong OpenCore nếu
+vừa thêm khóa NVRAM Bluetooth).
 
 ### Cài đặt thủ công
 
@@ -226,7 +229,7 @@ Chạy công cụ thu thập log **ngay sau khi lỗi xảy ra**, trước khi k
 lại Bluetooth hoặc bật/tắt Wi-Fi:
 
 ```sh
-script="$(curl -fsSL https://raw.githubusercontent.com/Dino-VN/MtkWireless/main/scripts/collect-logs.sh)" && sudo bash -c "$script"
+curl -fsSL https://raw.githubusercontent.com/Dino-VN/MtkWireless/main/scripts/collect-logs.sh | sudo bash
 ```
 
 Công cụ tạo `MtkWireless-Logs-<date>-<random>.zip` trên Desktop. Gói log
@@ -236,10 +239,10 @@ Wi-Fi / Bluetooth / AirDrop trong 5 phút gần nhất. Công cụ chỉ đọc:
 khởi động lại daemon, nạp kext, thay đổi cài đặt hoặc tải dữ liệu lên đâu.
 Không cần Xcode hoặc Python.
 
-Các tùy chọn hữu ích, thêm sau `--`:
+Khi cần thêm tùy chọn (truyền sau `bash -s --`):
 
 ```sh
-sudo bash -c "$script" -- --last 15m --verbose --notes "AirDrop Mac to iPhone stalls"
+curl -fsSL https://raw.githubusercontent.com/Dino-VN/MtkWireless/main/scripts/collect-logs.sh | sudo bash -s -- --last 15m --verbose --notes "AirDrop Mac to iPhone stalls"
 ```
 
 | Tùy chọn | Tác dụng |
